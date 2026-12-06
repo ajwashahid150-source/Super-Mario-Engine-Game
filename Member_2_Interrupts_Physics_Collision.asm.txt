@@ -1,0 +1,779 @@
+InstallInterrupts:
+    push ax
+    push bx
+    push dx
+    push es
+
+    mov ax,3509h
+    int 21h
+    mov [old_int09_off],bx
+    mov [old_int09_seg],es
+    mov ax,3508h
+    int 21h
+    mov [old_int08_off],bx
+    mov [old_int08_seg],es
+
+    mov ax,2509h
+    mov dx,KeyboardISR
+    int 21h
+    mov ax,2508h
+    mov dx,TimerISR
+    int 21h
+
+    cli
+    mov al,36h                          ; channel 0, mode 3, lo/hi byte
+    out 43h,al
+    mov ax,PIT_DIVISOR
+    out 40h,al
+    mov al,ah
+    out 40h,al
+    sti
+
+    pop es
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+; ------------------------------------------------------------------------------
+; RestoreInterrupts: puts back both vectors and the original 18.2 Hz timer rate.
+;   Called on every exit path.  Registers changed: none.
+; ------------------------------------------------------------------------------
+RestoreInterrupts:
+    push ax
+    push dx
+    push ds
+    cli
+    mov al,36h
+    out 43h,al
+    xor al,al                           ; divisor 0 = 65536 = 18.2 Hz
+    out 40h,al
+    out 40h,al
+
+    mov dx,[cs:old_int09_off]
+    mov ds,[cs:old_int09_seg]
+    mov ax,2509h
+    int 21h
+    mov dx,[cs:old_int08_off]           ; DS now changed: always use CS: override
+    mov ds,[cs:old_int08_seg]
+    mov ax,2508h
+    int 21h
+    sti
+    pop ds
+    pop dx
+    pop ax
+    ret
+
+; ------------------------------------------------------------------------------
+; KeyboardISR (INT 09h): reads port 60h, keeps key_states (held) and key_hit
+;   (new press).  Ignores E0 prefix and the "fake shift" codes sent with arrows.
+; ------------------------------------------------------------------------------
+KeyboardISR:
+    push ax
+    push bx
+    push ds
+    push cs
+    pop ds
+
+    in al,60h
+    cmp al,0E0h
+    jne KeyboardISR_continue_40
+    jmp KeyboardISR_set_e0
+KeyboardISR_continue_40:
+    cmp al,0E1h
+    jne KeyboardISR_continue_41
+    jmp KeyboardISR_eoi
+KeyboardISR_continue_41:
+    mov ah,[flag_e0]
+    mov byte [flag_e0],0
+    mov bl,al
+    and bl,7Fh
+    or ah,ah
+    jnz KeyboardISR_continue_42
+    jmp KeyboardISR_normal
+KeyboardISR_continue_42:
+    cmp bl,SCAN_LSHIFT                  ; fake shift that follows E0: ignore
+    jne KeyboardISR_continue_43
+    jmp KeyboardISR_eoi
+KeyboardISR_continue_43:
+    cmp bl,SCAN_RSHIFT
+    jne KeyboardISR_continue_44
+    jmp KeyboardISR_eoi
+KeyboardISR_continue_44:
+KeyboardISR_normal:
+    xor bh,bh
+    test al,80h
+    jz KeyboardISR_normal_continue_45
+    jmp KeyboardISR_released
+KeyboardISR_normal_continue_45:
+    cmp byte [key_states+bx],0
+    je KeyboardISR_normal_continue_46
+    jmp KeyboardISR_held
+KeyboardISR_normal_continue_46:
+    mov byte [key_hit+bx],1
+KeyboardISR_held:
+    mov byte [key_states+bx],1
+    jmp KeyboardISR_eoi
+KeyboardISR_released:
+    mov byte [key_states+bx],0
+    jmp KeyboardISR_eoi
+KeyboardISR_set_e0:
+    mov byte [flag_e0],1
+KeyboardISR_eoi:
+    mov al,20h
+    out 20h,al                          ; end of interrupt to the 8259 PIC
+    pop ds
+    pop bx
+    pop ax
+    iret
+
+; ------------------------------------------------------------------------------
+; TimerISR (INT 08h at 30 Hz): counts ticks, and chains to the original BIOS
+;   handler 18.2 times per second so the DOS clock stays correct.
+; ------------------------------------------------------------------------------
+TimerISR:
+    push ax
+    push ds
+    push cs
+    pop ds
+    inc word [timer_ticks]
+    mov ax,PIT_DIVISOR
+    add [pit_acc],ax
+    jnc TimerISR_continue_47
+    jmp TimerISR_chain
+TimerISR_continue_47:
+    mov al,20h
+    out 20h,al
+    pop ds
+    pop ax
+    iret
+TimerISR_chain:
+    pop ds
+    pop ax
+    jmp far [cs:old_int08_off]          ; original handler sends EOI and IRETs
+
+; ------------------------------------------------------------------------------
+; ClearKeyHits: clears all "new key press" flags.  Registers changed: none.
+; ------------------------------------------------------------------------------
+ClearKeyHits:
+    push ax
+    push cx
+    push di
+    push es
+    push cs
+    pop es
+    mov di,key_hit
+    mov cx,128
+    xor al,al
+    cld
+    rep stosb
+    pop es
+    pop di
+    pop cx
+    pop ax
+    ret
+
+; ==============================================================================
+; HERO MOVEMENT AND PHYSICS (Module 9)
+; ==============================================================================
+
+; ------------------------------------------------------------------------------
+; AddFixed(velocity, address): adds an 8.8 velocity to a 16.8 position stored as
+;   [address]=fraction word, [address+2]=pixel word.
+;   Inputs (stack): [bp+6]=velocity, [bp+4]=address.  Registers changed: none.
+; ------------------------------------------------------------------------------
+AddFixed:
+    push bp
+    mov bp,sp
+    push ax
+    push bx
+    push dx
+    mov ax,[bp+6]
+    mov bx,[bp+4]
+    mov dx,ax
+    sar dx,8                            ; high word = signed whole pixels
+    shl ax,8                            ; low word  = fraction
+    add [bx],ax
+    adc [bx+2],dx
+    pop dx
+    pop bx
+    pop ax
+    pop bp
+    ret 4
+
+; ------------------------------------------------------------------------------
+; MarioHeight: returns AX = 16 (Small) or 32 (Super).  Only AX changes.
+; ------------------------------------------------------------------------------
+MarioHeight:
+    mov ax,16
+    cmp byte [mario_form],FORM_SUPER
+    je MarioHeight_continue_48
+    jmp MarioHeight_done
+MarioHeight_continue_48:
+    mov ax,32
+MarioHeight_done:
+    ret
+
+; ------------------------------------------------------------------------------
+; UpdateMarioPhysics: acceleration, friction, jump, variable jump, gravity,
+;   collision (via MoveMarioX/Y) and pose.  Registers changed: none.
+; ------------------------------------------------------------------------------
+UpdateMarioPhysics:
+    push ax
+    push bx
+    push cx
+    push dx
+
+    mov ax,[mario_y]
+    mov [mario_old_y],ax                ; previous frame position (stomp test)
+
+    mov cx,MAX_WALK_SPEED               ; speed limit: walk or run
+    cmp byte [key_states+SCAN_LSHIFT],1
+    jne UpdateMarioPhysics_continue_49
+    jmp UpdateMarioPhysics_run
+UpdateMarioPhysics_continue_49:
+    cmp byte [key_states+SCAN_RSHIFT],1
+    je UpdateMarioPhysics_continue_50
+    jmp UpdateMarioPhysics_keys
+UpdateMarioPhysics_continue_50:
+UpdateMarioPhysics_run:
+    mov cx,MAX_RUN_SPEED
+UpdateMarioPhysics_keys:
+    cmp byte [key_states+SCAN_RIGHT],1
+    jne UpdateMarioPhysics_keys_continue_51
+    jmp UpdateMarioPhysics_accel_right
+UpdateMarioPhysics_keys_continue_51:
+    cmp byte [key_states+SCAN_LEFT],1
+    jne UpdateMarioPhysics_keys_continue_52
+    jmp UpdateMarioPhysics_accel_left
+UpdateMarioPhysics_keys_continue_52:
+
+    mov ax,[mario_vx]                   ; no key: friction
+    cmp ax,0
+    jne UpdateMarioPhysics_keys_continue_53
+    jmp UpdateMarioPhysics_horiz_done
+UpdateMarioPhysics_keys_continue_53:
+    jle UpdateMarioPhysics_keys_continue_54
+    jmp UpdateMarioPhysics_fric_pos
+UpdateMarioPhysics_keys_continue_54:
+    add ax,FRICTION
+    cmp ax,0
+    jg UpdateMarioPhysics_keys_continue_55
+    jmp UpdateMarioPhysics_fric_store
+UpdateMarioPhysics_keys_continue_55:
+    xor ax,ax
+    jmp UpdateMarioPhysics_fric_store
+UpdateMarioPhysics_fric_pos:
+    sub ax,FRICTION
+    cmp ax,0
+    jl UpdateMarioPhysics_fric_pos_continue_56
+    jmp UpdateMarioPhysics_fric_store
+UpdateMarioPhysics_fric_pos_continue_56:
+    xor ax,ax
+UpdateMarioPhysics_fric_store:
+    mov [mario_vx],ax
+    jmp UpdateMarioPhysics_horiz_done
+
+UpdateMarioPhysics_accel_right:
+    mov byte [mario_facing],0
+    mov ax,[mario_vx]
+    cmp ax,0
+    jl UpdateMarioPhysics_accel_right_continue_57
+    jmp UpdateMarioPhysics_add_right
+UpdateMarioPhysics_accel_right_continue_57:
+    add ax,BRAKE_ACCEL                  ; opposite direction brakes faster
+    jmp UpdateMarioPhysics_store_vx
+UpdateMarioPhysics_add_right:
+    add ax,WALK_ACCEL
+    cmp ax,cx
+    jg UpdateMarioPhysics_add_right_continue_58
+    jmp UpdateMarioPhysics_store_vx
+UpdateMarioPhysics_add_right_continue_58:
+    mov ax,cx
+    jmp UpdateMarioPhysics_store_vx
+UpdateMarioPhysics_accel_left:
+    mov byte [mario_facing],1
+    mov ax,[mario_vx]
+    cmp ax,0
+    jg UpdateMarioPhysics_accel_left_continue_59
+    jmp UpdateMarioPhysics_sub_left
+UpdateMarioPhysics_accel_left_continue_59:
+    sub ax,BRAKE_ACCEL
+    jmp UpdateMarioPhysics_store_vx
+UpdateMarioPhysics_sub_left:
+    sub ax,WALK_ACCEL
+    mov dx,cx
+    neg dx
+    cmp ax,dx
+    jl UpdateMarioPhysics_sub_left_continue_60
+    jmp UpdateMarioPhysics_store_vx
+UpdateMarioPhysics_sub_left_continue_60:
+    mov ax,dx
+UpdateMarioPhysics_store_vx:
+    mov [mario_vx],ax
+
+UpdateMarioPhysics_horiz_done:
+    mov al,[key_hit+SCAN_SPACE]         ; a quick tap (even between two frames) counts
+    mov byte [key_hit+SCAN_SPACE],0
+    or al,[key_states+SCAN_SPACE]
+    jnz UpdateMarioPhysics_horiz_done_continue_61
+    jmp UpdateMarioPhysics_var_jump   ; jump only from the ground
+UpdateMarioPhysics_horiz_done_continue_61:
+    cmp byte [mario_on_ground],1
+    je UpdateMarioPhysics_horiz_done_continue_62
+    jmp UpdateMarioPhysics_var_jump
+UpdateMarioPhysics_horiz_done_continue_62:
+    mov word [mario_vy],JUMP_START_SPEED
+    push word SND_JUMP                  ; bonus sound
+    call PlaySound
+    mov byte [mario_on_ground],0
+UpdateMarioPhysics_var_jump:                              ; released early while rising: cut speed
+    cmp word [mario_vy],0
+    jl UpdateMarioPhysics_var_jump_continue_63
+    jmp UpdateMarioPhysics_gravity
+UpdateMarioPhysics_var_jump_continue_63:
+    cmp byte [key_states+SCAN_SPACE],0
+    je UpdateMarioPhysics_var_jump_continue_64
+    jmp UpdateMarioPhysics_gravity
+UpdateMarioPhysics_var_jump_continue_64:
+    cmp word [mario_vy],JUMP_CUTOFF_SPEED
+    jl UpdateMarioPhysics_var_jump_continue_65
+    jmp UpdateMarioPhysics_gravity
+UpdateMarioPhysics_var_jump_continue_65:
+    mov word [mario_vy],JUMP_CUTOFF_SPEED
+UpdateMarioPhysics_gravity:
+    add word [mario_vy],GRAVITY
+    cmp word [mario_vy],MAX_FALL_SPEED
+    jg UpdateMarioPhysics_gravity_continue_66
+    jmp UpdateMarioPhysics_collide
+UpdateMarioPhysics_gravity_continue_66:
+    mov word [mario_vy],MAX_FALL_SPEED
+UpdateMarioPhysics_collide:
+    call MoveMarioX
+    call MoveMarioY
+
+    cmp byte [mario_on_ground],0        ; pose
+    je UpdateMarioPhysics_collide_continue_67
+    jmp UpdateMarioPhysics_ground_pose
+UpdateMarioPhysics_collide_continue_67:
+    mov byte [mario_pose],POSE_JUMP
+    jmp UpdateMarioPhysics_finish
+UpdateMarioPhysics_ground_pose:
+    cmp word [mario_vx],0
+    jne UpdateMarioPhysics_ground_pose_continue_68
+    jmp UpdateMarioPhysics_stand
+UpdateMarioPhysics_ground_pose_continue_68:
+    inc byte [mario_anim_counter]
+    test byte [mario_anim_counter],04h
+    jz UpdateMarioPhysics_ground_pose_continue_69
+    jmp UpdateMarioPhysics_run_pose
+UpdateMarioPhysics_ground_pose_continue_69:
+UpdateMarioPhysics_stand:
+    mov byte [mario_pose],POSE_STAND
+    jmp UpdateMarioPhysics_finish
+UpdateMarioPhysics_run_pose:
+    mov byte [mario_pose],POSE_RUN
+UpdateMarioPhysics_finish:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; ------------------------------------------------------------------------------
+; ColumnSolid(px, py, h): AX=1 if any of three points (py+2, py+h/2, py+h-2) in
+;   column px is a solid tile.  Inputs (stack): [bp+8]=px [bp+6]=py [bp+4]=h.
+; ------------------------------------------------------------------------------
+ColumnSolid:
+    push bp
+    mov bp,sp
+    push bx
+    mov bx,[bp+6]
+    add bx,2
+    push word [bp+8]
+    push bx
+    call IsSolidAt
+    or ax,ax
+    jz ColumnSolid_continue_70
+    jmp ColumnSolid_out
+ColumnSolid_continue_70:
+    mov bx,[bp+4]
+    shr bx,1
+    add bx,[bp+6]
+    push word [bp+8]
+    push bx
+    call IsSolidAt
+    or ax,ax
+    jz ColumnSolid_continue_71
+    jmp ColumnSolid_out
+ColumnSolid_continue_71:
+    mov bx,[bp+4]
+    sub bx,2
+    add bx,[bp+6]
+    push word [bp+8]
+    push bx
+    call IsSolidAt
+ColumnSolid_out:
+    pop bx
+    pop bp
+    ret 6
+
+; ------------------------------------------------------------------------------
+; MoveMarioX: horizontal move, left screen wall, level end, tile walls.
+; ------------------------------------------------------------------------------
+MoveMarioX:
+    push ax
+    push bx
+    push cx
+    push dx
+
+    push word [mario_vx]
+    push word mario_xf
+    call AddFixed
+
+    mov ax,[mario_x]
+    cmp ax,[camera_x]                   ; invisible wall at the left screen edge
+    jl MoveMarioX_continue_72
+    jmp MoveMarioX_chk_right
+MoveMarioX_continue_72:
+    mov ax,[camera_x]
+    mov [mario_x],ax
+    mov word [mario_xf],0
+    mov word [mario_vx],0
+MoveMarioX_chk_right:
+    cmp ax,LEVEL_RIGHT_LIMIT
+    jg MoveMarioX_chk_right_continue_73
+    jmp MoveMarioX_walls
+MoveMarioX_chk_right_continue_73:
+    mov ax,LEVEL_RIGHT_LIMIT
+    mov [mario_x],ax
+    mov word [mario_xf],0
+    mov word [mario_vx],0
+MoveMarioX_walls:
+    mov dx,[mario_vx]
+    cmp dx,0
+    jne MoveMarioX_walls_continue_74
+    jmp MoveMarioX_done
+MoveMarioX_walls_continue_74:
+    jge MoveMarioX_walls_continue_75
+    jmp MoveMarioX_left
+MoveMarioX_walls_continue_75:
+    call MarioHeight
+    mov cx,ax
+    mov ax,[mario_x]
+    add ax,13                           ; right edge of the 12-pixel hitbox
+    push ax
+    push word [mario_y]
+    push cx
+    call ColumnSolid
+    or ax,ax
+    jnz MoveMarioX_walls_continue_76
+    jmp MoveMarioX_done
+MoveMarioX_walls_continue_76:
+    mov ax,[mario_x]
+    add ax,13
+    and ax,0FFF0h
+    sub ax,14                           ; place him against the wall
+    mov [mario_x],ax
+    mov word [mario_xf],0
+    mov word [mario_vx],0
+    jmp MoveMarioX_done
+MoveMarioX_left:
+    call MarioHeight
+    mov cx,ax
+    mov ax,[mario_x]
+    add ax,2
+    push ax
+    push word [mario_y]
+    push cx
+    call ColumnSolid
+    or ax,ax
+    jnz MoveMarioX_left_continue_77
+    jmp MoveMarioX_done
+MoveMarioX_left_continue_77:
+    mov ax,[mario_x]
+    add ax,2
+    and ax,0FFF0h
+    add ax,14
+    mov [mario_x],ax
+    mov word [mario_xf],0
+    mov word [mario_vx],0
+MoveMarioX_done:
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; ------------------------------------------------------------------------------
+; MoveMarioY: vertical move, landing on floors, head hits (block trigger).
+; ------------------------------------------------------------------------------
+MoveMarioY:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    push word [mario_vy]
+    push word mario_yf
+    call AddFixed
+    call MarioHeight
+    mov cx,ax                           ; CX = height
+    cmp word [mario_vy],0
+    jge MoveMarioY_continue_78
+    jmp MoveMarioY_up
+MoveMarioY_continue_78:
+
+    mov bx,[mario_y]                    ; falling: test the pixel row under the feet
+    add bx,cx
+    mov si,[mario_x]
+    add si,3
+    push si
+    push bx
+    call IsSolidAt
+    or ax,ax
+    jz MoveMarioY_continue_79
+    jmp MoveMarioY_land
+MoveMarioY_continue_79:
+    mov si,[mario_x]
+    add si,12
+    push si
+    push bx
+    call IsSolidAt
+    or ax,ax
+    jz MoveMarioY_continue_80
+    jmp MoveMarioY_land
+MoveMarioY_continue_80:
+    mov byte [mario_on_ground],0
+    jmp MoveMarioY_done
+MoveMarioY_land:
+    and bx,0FFF0h
+    sub bx,cx
+    mov [mario_y],bx
+    mov word [mario_yf],0
+    mov word [mario_vy],0
+    mov byte [mario_on_ground],1
+    mov byte [mario_stomp_chain],0
+    jmp MoveMarioY_done
+
+MoveMarioY_up:
+    mov bx,[mario_y]
+    mov si,[mario_x]
+    add si,8                            ; centre of the head
+    push si
+    push bx
+    call IsSolidAt
+    mov dx,ax
+    mov si,[mario_x]
+    add si,4
+    push si
+    push bx
+    call IsSolidAt
+    or dx,ax
+    mov si,[mario_x]
+    add si,11
+    push si
+    push bx
+    call IsSolidAt
+    or dx,ax
+    jnz MoveMarioY_up_continue_81
+    jmp MoveMarioY_done
+MoveMarioY_up_continue_81:
+    and bx,0FFF0h                       ; head hits a solid tile: start falling
+    add bx,16
+    mov [mario_y],bx
+    mov word [mario_yf],0
+    mov word [mario_vy],0
+    mov ax,[mario_x]
+    add ax,8
+    dec bx
+    push ax                             ; tile under the centre of the head
+    push bx
+    call TriggerBlockHit
+MoveMarioY_done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; ==============================================================================
+; MAP ACCESS (Module 3)
+; ==============================================================================
+
+; ------------------------------------------------------------------------------
+; GetTileIndex(px, py): AX = byte index in the map or 0FFFFh when outside.
+;   Inputs (stack): [bp+6]=px, [bp+4]=py.
+; ------------------------------------------------------------------------------
+GetTileIndex:
+    push bp
+    mov bp,sp
+    push bx
+    mov ax,[bp+6]
+    mov bx,[bp+4]
+    cmp bx,BOTTOM_BORDER_Y              ; unsigned: negative values are "outside" too
+    jb GetTileIndex_continue_82
+    jmp GetTileIndex_bad
+GetTileIndex_continue_82:
+    cmp ax,LEVEL_WIDTH_PX
+    jb GetTileIndex_continue_83
+    jmp GetTileIndex_bad
+GetTileIndex_continue_83:
+    shr ax,4
+    shr bx,4
+    imul bx,bx,MAP_COLS
+    add ax,bx
+    jmp GetTileIndex_out
+GetTileIndex_bad:
+    mov ax,0FFFFh
+GetTileIndex_out:
+    pop bx
+    pop bp
+    ret 4
+
+; ------------------------------------------------------------------------------
+; GetTile(px, py): AX = tile code at pixel position (0 outside the map).
+; ------------------------------------------------------------------------------
+GetTile:
+    push bp
+    mov bp,sp
+    push bx
+    push word [bp+6]
+    push word [bp+4]
+    call GetTileIndex
+    cmp ax,0FFFFh
+    je GetTile_continue_84
+    jmp GetTile_inside
+GetTile_continue_84:
+    xor ax,ax
+    jmp GetTile_out
+GetTile_inside:
+    mov bx,ax
+    mov al,[working_map+bx]
+    xor ah,ah
+GetTile_out:
+    pop bx
+    pop bp
+    ret 4
+
+; ------------------------------------------------------------------------------
+; IsSolidAt(px, py): AX = 1 when the tile is solid (codes 1..10), else 0.
+; ------------------------------------------------------------------------------
+IsSolidAt:
+    push bp
+    mov bp,sp
+    push word [bp+6]
+    push word [bp+4]
+    call GetTile
+    cmp ax,TILE_GROUND
+    jae IsSolidAt_continue_85
+    jmp IsSolidAt_no
+IsSolidAt_continue_85:
+    cmp ax,TILE_STAIR_BLOCK
+    jbe IsSolidAt_continue_86
+    jmp IsSolidAt_no
+IsSolidAt_continue_86:
+    mov ax,1
+    jmp IsSolidAt_out
+IsSolidAt_no:
+    xor ax,ax
+IsSolidAt_out:
+    pop bp
+    ret 4
+
+; ------------------------------------------------------------------------------
+; IsFlagAt(px, py): AX = 1 when the tile is part of the flag pole.
+; ------------------------------------------------------------------------------
+IsFlagAt:
+    push bp
+    mov bp,sp
+    push word [bp+6]
+    push word [bp+4]
+    call GetTile
+    cmp ax,TILE_FLAG_POLE
+    jne IsFlagAt_continue_87
+    jmp IsFlagAt_yes
+IsFlagAt_continue_87:
+    cmp ax,TILE_FLAG_TOP
+    jne IsFlagAt_continue_88
+    jmp IsFlagAt_yes
+IsFlagAt_continue_88:
+    xor ax,ax
+    jmp IsFlagAt_out
+IsFlagAt_yes:
+    mov ax,1
+IsFlagAt_out:
+    pop bp
+    ret 4
+
+; ------------------------------------------------------------------------------
+; CheckFlagPole: AX = 1 when Mario overlaps the pole column.
+; ------------------------------------------------------------------------------
+CheckFlagPole:
+    push bx
+    push cx
+    push dx
+    call MarioHeight
+    mov cx,ax
+    mov dx,[mario_x]
+    add dx,8
+    mov bx,[mario_y]
+    add bx,2
+    push dx
+    push bx
+    call IsFlagAt
+    or ax,ax
+    jz CheckFlagPole_continue_89
+    jmp CheckFlagPole_out
+CheckFlagPole_continue_89:
+    mov bx,cx
+    shr bx,1
+    add bx,[mario_y]
+    push dx
+    push bx
+    call IsFlagAt
+    or ax,ax
+    jz CheckFlagPole_continue_90
+    jmp CheckFlagPole_out
+CheckFlagPole_continue_90:
+    mov bx,[mario_y]
+    add bx,cx
+    sub bx,2
+    push dx
+    push bx
+    call IsFlagAt
+CheckFlagPole_out:
+UpdateCamera:
+    push ax
+    push bx
+    mov ax,[mario_x]
+    sub ax,[camera_x]                   ; screen_x
+    cmp ax,CAMERA_SCROLL_TRIGGER
+    jg UpdateCamera_continue_178
+    jmp UpdateCamera_left_wall
+UpdateCamera_continue_178:
+    mov bx,[mario_x]
+    sub bx,CAMERA_SCROLL_TRIGGER
+    cmp bx,MAX_CAMERA_X
+    jg UpdateCamera_continue_179
+    jmp UpdateCamera_no_clamp
+UpdateCamera_continue_179:
+    mov bx,MAX_CAMERA_X
+UpdateCamera_no_clamp:
+    cmp bx,[camera_x]                   ; never decrease the camera
+    jg UpdateCamera_no_clamp_continue_180
+    jmp UpdateCamera_left_wall
+UpdateCamera_no_clamp_continue_180:
+    mov [camera_x],bx
+UpdateCamera_left_wall:
+    mov ax,[camera_x]
+    cmp [mario_x],ax
+    jl UpdateCamera_left_wall_continue_181
+    jmp UpdateCamera_done
+UpdateCamera_left_wall_continue_181:
+    mov [mario_x],ax
+    mov word [mario_xf],0
+    mov word [mario_vx],0
+UpdateCamera_done:
